@@ -8,7 +8,7 @@
   integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
 <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" />
 <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css" />
-<link rel="stylesheet" href="style.css?v=20261010" />
+<link rel="stylesheet" href="style.css?v=20261230" />
 </head>
 <body>
   <header>
@@ -17,10 +17,11 @@
 
   <div id="gate" class="gate">
     <form id="gate-form" class="gate-form">
-      <label for="gate-code">Access code</label>
-      <input id="gate-code" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" />
-      <button type="submit">Enter</button>
-      <p id="gate-error" class="gate-error" hidden>Incorrect code.</p>
+      <label for="gate-code">Password</label>
+      <input id="gate-code" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" />
+      <label class="gate-remember"><input id="gate-remember" type="checkbox" /> Remember me on this device</label>
+      <button id="gate-button" type="submit">Enter</button>
+      <p id="gate-error" class="gate-error" hidden></p>
     </form>
   </div>
 
@@ -45,8 +46,6 @@
     import {
       parseCSVText,
       parseTiersCSVText,
-      saveCache,
-      loadCache,
       hasValue,
       getProfitabilityColor,
       getLeaseCriticality,
@@ -60,70 +59,112 @@
     // style.css change.
     } from './logic.js?v=20261010';
 
-    // Access gate — a client-side speed bump only. It hides the map's UI
-    // from casual/accidental visitors (search engines, a shared link opened
-    // by the wrong person). It does NOT protect the underlying data: the
-    // published Google Sheet CSV below is fetched directly by URL and has
-    // no gate of its own, so anyone with that URL can read the raw data
-    // regardless of this code. Known and accepted limitation — see chat.
-    const GATE_CODE_HASH = 'f7807085357b00641c4338d3fa07e25437d52292058d3755bf5205137827427f';
-    const GATE_STORAGE_KEY = 'yr-store-map-gate-ok';
+    // Store data is served by the Google Apps Script bound to the Sheet
+    // (data/apps-script-protected-data.gs). The password is checked there, on
+    // Google's side: without it no data leaves the Sheet. This URL is not a
+    // secret, and the Sheet must NOT be "published to the web".
+    const DATA_URL = 'https://script.google.com/macros/s/AKfycbySkgVtXkGPQDOJOkM9ycwyyoQPo9h7r3UqlBKwyXzixumuwHFUhQfSOcG-9skFrItu/exec';
+    const PASSWORD_KEY = 'yr-store-map-password';
+    const GATE_ERRORS = {
+      password: 'Incorrect password.',
+      locked: 'Too many attempts — try again in an hour.',
+      network: "Couldn't load the data — check your connection and try again.",
+    };
 
-    async function sha256Hex(text) {
-      const data = new TextEncoder().encode(text);
-      const digest = await crypto.subtle.digest('SHA-256', data);
-      return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    // Earlier versions cached the whole store list and a gate flag in the
+    // browser. Neither must survive now that the data is protected.
+    function purgeLegacyStorage() {
+      try {
+        localStorage.removeItem('yr-store-map:cache:v1');
+        localStorage.removeItem('yr-store-map-gate-ok');
+      } catch (err) { /* storage unavailable: nothing to purge */ }
     }
 
-    async function initGate() {
+    function readPassword() {
+      try {
+        return sessionStorage.getItem(PASSWORD_KEY) || localStorage.getItem(PASSWORD_KEY);
+      } catch (err) { return null; }
+    }
+
+    function storePassword(password, remember) {
+      try {
+        (remember ? localStorage : sessionStorage).setItem(PASSWORD_KEY, password);
+      } catch (err) { /* the visitor will simply be asked again */ }
+    }
+
+    function forgetPassword() {
+      try {
+        sessionStorage.removeItem(PASSWORD_KEY);
+        localStorage.removeItem(PASSWORD_KEY);
+      } catch (err) { /* nothing stored */ }
+    }
+
+    async function requestData(password) {
+      // text/plain keeps this a "simple" request: Apps Script cannot answer
+      // a CORS preflight.
+      const response = await fetch(DATA_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: password,
+        cache: 'no-store',
+      });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      return response.json();
+    }
+
+    // Resolves with the data once the script has accepted a password.
+    function openGate() {
       const gate = document.getElementById('gate');
       const form = document.getElementById('gate-form');
       const input = document.getElementById('gate-code');
+      const remember = document.getElementById('gate-remember');
+      const button = document.getElementById('gate-button');
       const error = document.getElementById('gate-error');
 
-      if (localStorage.getItem(GATE_STORAGE_KEY) === GATE_CODE_HASH) {
-        gate.hidden = true;
-        return;
-      }
-
-      gate.hidden = false;
-      input.focus();
-
-      form.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const hash = await sha256Hex(input.value.trim());
-        if (hash === GATE_CODE_HASH) {
-          localStorage.setItem(GATE_STORAGE_KEY, GATE_CODE_HASH);
-          gate.hidden = true;
-          error.hidden = true;
-        } else {
+      return new Promise((resolve) => {
+        function fail(message) {
+          error.textContent = message;
           error.hidden = false;
           input.value = '';
           input.focus();
         }
-      });
 
-      // Block until the gate is passed.
-      await new Promise((resolve) => {
-        const observer = new MutationObserver(() => {
-          if (gate.hidden) {
-            observer.disconnect();
-            resolve();
+        // keep: true/false for a typed password, null for an already stored one.
+        async function attempt(password, keep) {
+          button.disabled = true;
+          button.textContent = 'Loading…';
+          error.hidden = true;
+          try {
+            const data = await requestData(password);
+            if (data.ok) {
+              if (keep !== null) storePassword(password, keep);
+              input.value = '';
+              gate.hidden = true;
+              resolve(data);
+              return;
+            }
+            forgetPassword();
+            fail(GATE_ERRORS[data.error] || GATE_ERRORS.network);
+          } catch (err) {
+            console.error('Failed to fetch store data:', err);
+            fail(GATE_ERRORS.network);
+          } finally {
+            button.disabled = false;
+            button.textContent = 'Enter';
           }
+        }
+
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const password = input.value.trim();
+          if (password && !button.disabled) attempt(password, remember.checked);
         });
-        observer.observe(gate, { attributes: true, attributeFilter: ['hidden'] });
+
+        input.focus();
+        const stored = readPassword();
+        if (stored) attempt(stored, null);
       });
     }
-
-    // Published "Ops" sheet CSV — see data/SETUP.md for how this is generated.
-    const OPS_CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRzTnVl6qH23BclFeT_Uv32xbLliGlNLHn-o4fE3s5MTCy7ZbILXmDKr_G3QvJftSMWjfEJ7bhp8Cxl/pub?gid=469869102&single=true&output=csv';
-
-    // Published "ProfitabilityTiers" sheet CSV — lets the thresholds and
-    // colors be changed from the Sheet without touching code. If this ever
-    // fails to fetch, the map falls back to DEFAULT_PROFITABILITY_TIERS,
-    // which is fine — this is cosmetic, not a load-bearing failure mode
-    // like the ops data is.
-    const PROFITABILITY_TIERS_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRzTnVl6qH23BclFeT_Uv32xbLliGlNLHn-o4fE3s5MTCy7ZbILXmDKr_G3QvJftSMWjfEJ7bhp8Cxl/pub?gid=892996556&single=true&output=csv';
 
     const banner = document.getElementById('banner');
     const mapEl = document.getElementById('map');
@@ -139,10 +180,6 @@
       banner.textContent = message;
       banner.className = 'banner banner--' + kind;
       banner.hidden = false;
-    }
-
-    function hideBanner() {
-      banner.hidden = true;
     }
 
     function escapeHtml(str) {
@@ -237,27 +274,17 @@
       infoPanel.hidden = false;
     }
 
-    // Starts as the hardcoded defaults; fetchProfitabilityTiers() replaces
-    // it wholesale if the published ProfitabilityTiers sheet parses with at
-    // least one valid tier. Colors/thresholds are cosmetic, so a fetch
-    // failure here degrades gracefully instead of blocking the map like the
-    // ops-data fetch does.
+    // Starts as the hardcoded defaults; applyProfitabilityTiers() replaces
+    // it wholesale if the ProfitabilityTiers tab parses with at least one
+    // valid tier. Colors/thresholds are cosmetic, so a bad tab degrades
+    // gracefully instead of blocking the map.
     let profitabilityTiers = DEFAULT_PROFITABILITY_TIERS;
 
-    async function fetchProfitabilityTiers() {
-      if (!PROFITABILITY_TIERS_URL || PROFITABILITY_TIERS_URL.startsWith('PLACEHOLDER')) {
-        return; // sheet not set up yet — keep defaults, no error needed
-      }
-      try {
-        const response = await fetch(PROFITABILITY_TIERS_URL, { cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        const csvText = await response.text();
-        const { tiers, skipped } = parseTiersCSVText(csvText);
-        if (skipped.length) console.warn('Skipped rows while parsing profitability tiers:', skipped);
-        if (tiers.length) profitabilityTiers = tiers; // keep defaults if the sheet had nothing valid
-      } catch (err) {
-        console.warn('Failed to fetch profitability tiers, using defaults:', err);
-      }
+    function applyProfitabilityTiers(csvText) {
+      if (!csvText) return;
+      const { tiers, skipped } = parseTiersCSVText(csvText);
+      if (skipped.length) console.warn('Skipped rows while parsing profitability tiers:', skipped);
+      if (tiers.length) profitabilityTiers = tiers; // keep defaults if the sheet had nothing valid
     }
 
     let map;
@@ -370,61 +397,29 @@
       }
     }
 
-    function latestUpdatedAt(stores) {
-      let latest = null;
-      for (const s of stores) {
-        if (!s.updatedAt) continue;
-        const d = new Date(s.updatedAt);
-        if (isNaN(d.getTime())) continue;
-        if (!latest || d > latest) latest = d;
+    function showStores(csvText) {
+      const { stores, skipped } = parseCSVText(csvText);
+      if (skipped.length) console.warn('Skipped rows while parsing ops data:', skipped);
+      if (!stores.length) {
+        showBanner('No store data received — check the Sheet.', 'error');
+        return;
       }
-      return latest;
-    }
-
-    function formatTimestamp(iso) {
-      if (!iso) return 'an unknown time';
-      const d = new Date(iso);
-      if (isNaN(d.getTime())) return 'an unknown time';
-      return d.toLocaleString();
-    }
-
-    async function fetchOpsData() {
-      try {
-        const response = await fetch(OPS_CSV_URL, { cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        const csvText = await response.text();
-        const { stores, skipped } = parseCSVText(csvText);
-        if (skipped.length) console.warn('Skipped rows while parsing ops data:', skipped);
-
-        const updatedAt = latestUpdatedAt(stores);
-        saveCache(stores, updatedAt ? updatedAt.toISOString() : null);
-
-        renderMap(stores);
-        hideBanner();
-      } catch (err) {
-        console.error('Failed to fetch live store data:', err);
-        const cached = loadCache();
-        if (cached && cached.stores && cached.stores.length) {
-          renderMap(cached.stores);
-          const asOf = cached.updatedAt || cached.cachedAt;
-          showBanner(`Data may be outdated — showing data as of ${formatTimestamp(asOf)}.`, 'stale');
-        } else {
-          showBanner("Couldn't load store data — try refreshing the page.", 'error');
-        }
-      }
+      renderMap(stores);
     }
 
     async function boot() {
-      await initGate();
+      purgeLegacyStorage();
       const leafletOk = typeof L !== 'undefined' && typeof L.markerClusterGroup === 'function';
       const papaOk = typeof Papa !== 'undefined';
       if (window.__scriptLoadFailed || !leafletOk || !papaOk) {
+        document.getElementById('gate').hidden = true;
         mapEl.innerHTML = '';
         showBanner('Map failed to load — check your connection (or disable content blockers for this page), then refresh.', 'error');
         return;
       }
-      await fetchProfitabilityTiers(); // best-effort, never blocks on failure
-      fetchOpsData();
+      const data = await openGate();
+      applyProfitabilityTiers(data.tiers);
+      showStores(data.ops);
     }
 
     boot();

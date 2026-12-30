@@ -128,6 +128,22 @@ header h1 {
   cursor: pointer;
 }
 
+.gate-form .gate-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gate-form .gate-remember input {
+  width: auto;
+  padding: 0;
+}
+
+.gate-form button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 .gate-error {
   color: #f8d7da;
   font-size: 0.85rem;
